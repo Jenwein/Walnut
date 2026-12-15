@@ -2,16 +2,16 @@
 
 #include <glm/glm.hpp>
 
-#include <spdlog/fmt/fmt.h>
+#include <format>
 
-namespace fmt {
+namespace std {
 
 	template<>
 	struct formatter<glm::vec2>
 	{
 		char presentation = 'f';
 
-		constexpr auto parse(format_parse_context& ctx) -> decltype(ctx.begin())
+		constexpr auto parse(format_parse_context& ctx)
 		{
 			auto it = ctx.begin(), end = ctx.end();
 			if (it != end && (*it == 'f' || *it == 'e')) presentation = *it++;
@@ -22,11 +22,11 @@ namespace fmt {
 		}
 
 		template <typename FormatContext>
-		auto format(const glm::vec2& vec, FormatContext& ctx) const -> decltype(ctx.out())
+		auto format(const glm::vec2& vec, FormatContext& ctx) const
 		{
 			return presentation == 'f'
-				? fmt::format_to(ctx.out(), "({:.3f}, {:.3f})", vec.x, vec.y)
-				: fmt::format_to(ctx.out(), "({:.3e}, {:.3e})", vec.x, vec.y);
+				? std::format_to(ctx.out(), "({:.3f}, {:.3f})", vec.x, vec.y)
+				: std::format_to(ctx.out(), "({:.3e}, {:.3e})", vec.x, vec.y);
 		}
 	};
 
@@ -35,7 +35,7 @@ namespace fmt {
 	{
 		char presentation = 'f';
 
-		constexpr auto parse(format_parse_context& ctx) -> decltype(ctx.begin())
+		constexpr auto parse(format_parse_context& ctx)
 		{
 			auto it = ctx.begin(), end = ctx.end();
 			if (it != end && (*it == 'f' || *it == 'e')) presentation = *it++;
@@ -46,11 +46,11 @@ namespace fmt {
 		}
 
 		template <typename FormatContext>
-		auto format(const glm::vec3& vec, FormatContext& ctx) const -> decltype(ctx.out())
+		auto format(const glm::vec3& vec, FormatContext& ctx) const
 		{
 			return presentation == 'f'
-				? fmt::format_to(ctx.out(), "({:.3f}, {:.3f}, {:.3f})", vec.x, vec.y, vec.z)
-				: fmt::format_to(ctx.out(), "({:.3e}, {:.3e}, {:.3e})", vec.x, vec.y, vec.z);
+				? std::format_to(ctx.out(), "({:.3f}, {:.3f}, {:.3f})", vec.x, vec.y, vec.z)
+				: std::format_to(ctx.out(), "({:.3e}, {:.3e}, {:.3e})", vec.x, vec.y, vec.z);
 		}
 	};
 
@@ -59,7 +59,7 @@ namespace fmt {
 	{
 		char presentation = 'f';
 
-		constexpr auto parse(format_parse_context& ctx) -> decltype(ctx.begin())
+		constexpr auto parse(format_parse_context& ctx)
 		{
 			auto it = ctx.begin(), end = ctx.end();
 			if (it != end && (*it == 'f' || *it == 'e')) presentation = *it++;
@@ -70,11 +70,11 @@ namespace fmt {
 		}
 
 		template <typename FormatContext>
-		auto format(const glm::vec4& vec, FormatContext& ctx) const -> decltype(ctx.out())
+		auto format(const glm::vec4& vec, FormatContext& ctx) const
 		{
 			return presentation == 'f'
-				? fmt::format_to(ctx.out(), "({:.3f}, {:.3f}, {:.3f}, {:.3f})", vec.x, vec.y, vec.z, vec.w)
-				: fmt::format_to(ctx.out(), "({:.3e}, {:.3e}, {:.3e}, {:.3e})", vec.x, vec.y, vec.z, vec.w);
+				? std::format_to(ctx.out(), "({:.3f}, {:.3f}, {:.3f}, {:.3f})", vec.x, vec.y, vec.z, vec.w)
+				: std::format_to(ctx.out(), "({:.3e}, {:.3e}, {:.3e}, {:.3e})", vec.x, vec.y, vec.z, vec.w);
 		}
 	};
 

@@ -46,4 +46,4 @@ namespace Walnut
 		std::ifstream m_Stream;
 	};
 
-} // namespace Hazel
+} // namespace Walnut

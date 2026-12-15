@@ -53,7 +53,6 @@ namespace Walnut {
 
 		float m_TimeStep = 0.0f;
 		float m_FrameTime = 0.0f;
-		float m_LastFrameTime = 0.0f;
 
 		std::vector<std::shared_ptr<Layer>> m_LayerStack;
 		Timer m_AppTimer;

@@ -18,7 +18,7 @@ namespace Walnut
 	bool FileStreamWriter::WriteData(const char* data, size_t size)
 	{
 		m_Stream.write(data, size);
-		return true;
+		return m_Stream.good();
 	}
 
 	//==============================================================================
@@ -37,7 +37,7 @@ namespace Walnut
 	bool FileStreamReader::ReadData(char* destination, size_t size)
 	{
 		m_Stream.read(destination, size);
-		return true;
+		return m_Stream.good();
 	}
 
-} // namespace Hazel
+} // namespace Walnut

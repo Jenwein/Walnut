@@ -25,4 +25,4 @@ namespace Walnut
 		return ReadData((char*)string.data(), sizeof(char) * size);
 	}
 
-} // namespace Hazel
+} // namespace Walnut

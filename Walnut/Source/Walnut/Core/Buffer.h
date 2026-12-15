@@ -1,6 +1,6 @@
 #pragma once
 
-#include <memory>
+#include <stdint.h>
 #include <string.h>
 
 namespace Walnut {
@@ -43,8 +43,7 @@ namespace Walnut {
 
 		void Allocate(uint64_t size)
 		{
-			delete[](uint8_t*)Data;
-			Data = nullptr;
+			Release();
 
 			if (size == 0)
 				return;
@@ -69,13 +68,13 @@ namespace Walnut {
 		template<typename T>
 		T& Read(uint64_t offset = 0)
 		{
-			return *(T*)((uint32_t*)Data + offset);
+			return *(T*)((uint8_t*)Data + offset);
 		}
 
 		template<typename T>
 		const T& Read(uint64_t offset = 0) const
 		{
-			return *(T*)((uint32_t*)Data + offset);
+			return *(T*)((uint8_t*)Data + offset);
 		}
 
 		uint8_t* ReadBytes(uint64_t size, uint64_t offset) const

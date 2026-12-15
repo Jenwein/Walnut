@@ -11,7 +11,10 @@
 #include "spdlog/spdlog.h"
 #include "spdlog/fmt/ostr.h"
 
+#include <format>
 #include <map>
+#include <string>
+#include <string_view>
 
 #define WL_ASSERT_MESSAGE_BOX (!WL_DIST && WL_PLATFORM_WINDOWS)
 
@@ -56,7 +59,9 @@ namespace Walnut {
 		static void PrintMessageTag(Log::Type type, Log::Level level, std::string_view tag, std::string_view message);
 
 		template<typename... Args>
-		static void PrintAssertMessage(Log::Type type, std::string_view prefix, Args&&... args);
+		static void PrintAssertMessage(Log::Type type, std::string_view prefix, std::format_string<Args...> format, Args&&... args);
+
+		static void PrintAssertMessage(Log::Type type, std::string_view prefix);
 
 	public:
 		// Enum utils
@@ -188,18 +193,17 @@ namespace Walnut {
 
 
 	template<typename... Args>
-	void Log::PrintAssertMessage(Log::Type type, std::string_view prefix, Args&&... args)
+	void Log::PrintAssertMessage(Log::Type type, std::string_view prefix, std::format_string<Args...> format, Args&&... args)
 	{
 		auto logger = (type == Type::Core) ? GetCoreLogger() : GetClientLogger();
-		logger->error("{0}: {1}", prefix, fmt::vformat(fmt::make_format_args(args...)));
+		std::string message = std::format(format, std::forward<Args>(args)...);
+		logger->error("{0}: {1}", prefix, message);
 
 #if WL_ASSERT_MESSAGE_BOX
-		std::string message = fmt::vformat(fmt::make_format_args(args...));
 		MessageBoxA(nullptr, message.c_str(), "Walnut Assert", MB_OK | MB_ICONERROR);
 #endif
 	}
 
-	template<>
 	inline void Log::PrintAssertMessage(Log::Type type, std::string_view prefix)
 	{
 		auto logger = (type == Type::Core) ? GetCoreLogger() : GetClientLogger();

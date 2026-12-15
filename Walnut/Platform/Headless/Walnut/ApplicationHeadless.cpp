@@ -2,8 +2,8 @@
 
 #include "Walnut/Core/Log.h"
 
-#include <iostream>
 #include <chrono>
+#include <thread>
 
 extern bool g_ApplicationRunning;
 
@@ -53,19 +53,21 @@ namespace Walnut {
 	{
 		m_Running = true;
 
+		auto lastFrameTime = std::chrono::steady_clock::now();
+
 		// Main loop
 		while (m_Running)
 		{
 			for (auto& layer : m_LayerStack)
 				layer->OnUpdate(m_TimeStep);
 
-			if (m_Specification.SleepDuration > 0.0f)
+			if (m_Specification.SleepDuration > 0)
 				std::this_thread::sleep_for(std::chrono::milliseconds(m_Specification.SleepDuration));
 
-			float time = GetTime();
-			m_FrameTime = time - m_LastFrameTime;
+			const auto time = std::chrono::steady_clock::now();
+			m_FrameTime = std::chrono::duration<float>(time - lastFrameTime).count();
 			m_TimeStep = glm::min<float>(m_FrameTime, 0.0333f);
-			m_LastFrameTime = time;
+			lastFrameTime = time;
 		}
 
 	}

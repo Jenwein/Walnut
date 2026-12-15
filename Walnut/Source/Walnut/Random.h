@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <limits>
 #include <random>
 
 #include <glm/glm.hpp>
@@ -21,7 +23,7 @@ namespace Walnut {
 
 		static uint32_t UInt(uint32_t min, uint32_t max)
 		{
-			return min + (s_Distribution(s_RandomEngine) % (max - min + 1));
+			return std::uniform_int_distribution<uint32_t>(min, max)(s_RandomEngine);
 		}
 
 		static float Float()
@@ -45,7 +47,7 @@ namespace Walnut {
 		}
 	private:
 		static std::mt19937 s_RandomEngine;
-		static std::uniform_int_distribution<std::mt19937::result_type> s_Distribution;
+		static std::uniform_int_distribution<uint32_t> s_Distribution;
 	};
 
 }
