@@ -14,9 +14,9 @@ Library = {}
 Library["Vulkan"] = "%{LibraryDir.VulkanSDK}/vulkan-1.lib"
 
 group "Dependencies"
-   include "vendor/imgui"
-   include "vendor/glfw"
-   include "vendor/yaml-cpp"
+   include "vendor/premake/Build-ImGui.lua"
+   include "vendor/premake/Build-GLFW.lua"
+   include "vendor/premake/Build-yaml-cpp.lua"
 group ""
 
 group "Core"

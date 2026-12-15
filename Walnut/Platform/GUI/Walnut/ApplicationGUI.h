@@ -12,6 +12,7 @@
 #include <filesystem>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "backends/imgui_impl_vulkan.h"
 
 #include "vulkan/vulkan.h"
@@ -32,8 +33,8 @@ namespace Walnut {
 
 		bool WindowResizeable = true;
 
-		// Uses custom Walnut titlebar instead
-		// of Windows default
+		// Uses custom Walnut titlebar instead of the
+		// native one. Windows only, requires UseDockspace
 		bool CustomTitlebar = false;
 
 		// Uses a dockspace which takes up the
@@ -74,7 +75,7 @@ namespace Walnut {
 
 		float GetTime();
 		GLFWwindow* GetWindowHandle() const { return m_WindowHandle; }
-		bool IsTitleBarHovered() const { return m_TitleBarHovered; }
+		bool IsTitleBarHovered() const;
 
 		static VkInstance GetInstance();
 		static VkPhysicalDevice GetPhysicalDevice();
@@ -90,7 +91,8 @@ namespace Walnut {
 		template<typename Func>
 		void QueueEvent(Func&& func)
 		{
-			m_EventQueue.push(func);
+			std::scoped_lock<std::mutex> lock(m_EventQueueMutex);
+			m_EventQueue.push(std::forward<Func>(func));
 		}
 
 		static ImGui_ImplVulkanH_Window* GetMainWindowData();
@@ -102,6 +104,7 @@ namespace Walnut {
 		// For custom titlebars
 		void UI_DrawTitlebar(float& outTitlebarHeight);
 		void UI_DrawMenubar();
+		bool IsTitleBarDragArea(float x, float y) const;
 	private:
 		ApplicationSpecification m_Specification;
 		GLFWwindow* m_WindowHandle = nullptr;
@@ -109,9 +112,11 @@ namespace Walnut {
 
 		float m_TimeStep = 0.0f;
 		float m_FrameTime = 0.0f;
-		float m_LastFrameTime = 0.0f;
+		double m_LastFrameTime = 0.0;
 
-		bool m_TitleBarHovered = false;
+		// Relative to the main window
+		ImRect m_TitlebarDragRect;
+		ImRect m_TitlebarMenubarRect;
 
 		std::vector<std::shared_ptr<Layer>> m_LayerStack;
 		std::function<void()> m_MenubarCallback;

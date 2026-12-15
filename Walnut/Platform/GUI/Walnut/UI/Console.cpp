@@ -45,7 +45,7 @@ namespace Walnut::UI {
 		// Reserve enough left-over height for 1 separator + 1 input text
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 10.0f));
 		const float footer_height_to_reserve = ImGui::GetStyle().ItemSpacing.y + ImGui::GetFrameHeightWithSpacing();
-		ImGui::BeginChild("ScrollingRegion", ImVec2(0, -footer_height_to_reserve), false, ImGuiWindowFlags_HorizontalScrollbar);
+		ImGui::BeginChild("ScrollingRegion", ImVec2(0, -footer_height_to_reserve), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
 		if (ImGui::BeginPopupContextWindow())
 		{
 			if (ImGui::Selectable("Clear")) ClearLog();
@@ -69,14 +69,14 @@ namespace Walnut::UI {
 			ImVec4 finalColor = ImColor(m_MessageHistory[i].Color).Value;
 			if (!m_MessageHistory[i].Tag.empty())
 			{
-				ImGui::PushFont(Application::GetFont("Bold"));
+				ImGui::PushFont(Application::GetFont("Bold"), 0.0f);
 				ImGui::TextUnformatted(m_MessageHistory[i].Tag.c_str());
 				ImGui::PopFont();
 				ImGui::SameLine(0.0f, TextPadding);
 			}
 
 			if (m_MessageHistory[i].Italic)
-				ImGui::PushFont(Application::GetFont("Italic"));
+				ImGui::PushFont(Application::GetFont("Italic"), 0.0f);
 
 			ImGui::TextUnformatted(m_MessageHistory[i].Message.c_str());
 

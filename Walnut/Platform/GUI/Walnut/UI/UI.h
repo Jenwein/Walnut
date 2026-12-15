@@ -42,8 +42,6 @@ namespace Walnut::UI {
 
 	void RenderWindowOuterBorders(ImGuiWindow* window);
 
-	bool UpdateWindowManualResize(ImGuiWindow* window, ImVec2& newSize, ImVec2& newPosition);
-
 	// Menubar with custom rectangle
 	bool BeginMenubar(const ImRect& barRectangle);
 	void EndMenubar();
@@ -76,7 +74,7 @@ namespace Walnut::UI {
 	public:
 		ScopedFont(const ScopedFont&) = delete;
 		ScopedFont operator=(const ScopedFont&) = delete;
-		ScopedFont(ImFont* font) { ImGui::PushFont(font); }
+		ScopedFont(ImFont* font) { ImGui::PushFont(font, 0.0f); }
 		~ScopedFont() { ImGui::PopFont(); }
 	};
 

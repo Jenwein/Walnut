@@ -5,6 +5,8 @@
 
 #include "ApplicationGUI.h"
 
+#include "Walnut/Core/Log.h"
+
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
@@ -64,10 +66,24 @@ namespace Walnut {
 			m_Format = ImageFormat::RGBA;
 		}
 
+		if (!data)
+		{
+			// Use a single magenta pixel, so the image is still valid and the problem is visible
+			WL_CORE_ERROR_TAG("Image", "Could not load {}: {}", m_Filepath, stbi_failure_reason());
+
+			const uint32_t errorPixel = 0xffff00ff;
+			m_Format = ImageFormat::RGBA;
+			m_Width = 1;
+			m_Height = 1;
+			AllocateMemory(Utils::BytesPerPixel(m_Format));
+			SetData(&errorPixel);
+			return;
+		}
+
 		m_Width = width;
 		m_Height = height;
-		
-		AllocateMemory(m_Width * m_Height * Utils::BytesPerPixel(m_Format));
+
+		AllocateMemory((uint64_t)m_Width * m_Height * Utils::BytesPerPixel(m_Format));
 		SetData(data);
 		stbi_image_free(data);
 	}
@@ -75,7 +91,7 @@ namespace Walnut {
 	Image::Image(uint32_t width, uint32_t height, ImageFormat format, const void* data)
 		: m_Width(width), m_Height(height), m_Format(format)
 	{
-		AllocateMemory(m_Width * m_Height * Utils::BytesPerPixel(m_Format));
+		AllocateMemory((uint64_t)m_Width * m_Height * Utils::BytesPerPixel(m_Format));
 		if (data)
 			SetData(data);
 	}
@@ -137,35 +153,18 @@ namespace Walnut {
 			check_vk_result(err);
 		}
 
-		// Create sampler:
-		{
-			VkSamplerCreateInfo info = {};
-			info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-			info.magFilter = VK_FILTER_LINEAR;
-			info.minFilter = VK_FILTER_LINEAR;
-			info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-			info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-			info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-			info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-			info.minLod = -1000;
-			info.maxLod = 1000;
-			info.maxAnisotropy = 1.0f;
-			VkResult err = vkCreateSampler(device, &info, nullptr, &m_Sampler);
-			check_vk_result(err);
-		}
-
 		// Create the Descriptor Set:
-		m_DescriptorSet = (VkDescriptorSet)ImGui_ImplVulkan_AddTexture(m_Sampler, m_ImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		m_DescriptorSet = ImGui_ImplVulkan_AddTexture(m_ImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	}
 
 	void Image::Release()
 	{
-		Application::SubmitResourceFree([sampler = m_Sampler, imageView = m_ImageView, image = m_Image,
+		Application::SubmitResourceFree([descriptorSet = m_DescriptorSet, imageView = m_ImageView, image = m_Image,
 			memory = m_Memory, stagingBuffer = m_StagingBuffer, stagingBufferMemory = m_StagingBufferMemory]()
 		{
 			VkDevice device = Application::GetDevice();
 
-			vkDestroySampler(device, sampler, nullptr);
+			ImGui_ImplVulkan_RemoveTexture(descriptorSet);
 			vkDestroyImageView(device, imageView, nullptr);
 			vkDestroyImage(device, image, nullptr);
 			vkFreeMemory(device, memory, nullptr);
@@ -173,7 +172,7 @@ namespace Walnut {
 			vkFreeMemory(device, stagingBufferMemory, nullptr);
 		});
 
-		m_Sampler = nullptr;
+		m_DescriptorSet = nullptr;
 		m_ImageView = nullptr;
 		m_Image = nullptr;
 		m_Memory = nullptr;
@@ -185,7 +184,7 @@ namespace Walnut {
 	{
 		VkDevice device = Application::GetDevice();
 
-		size_t upload_size = m_Width * m_Height * Utils::BytesPerPixel(m_Format);
+		size_t upload_size = (uint64_t)m_Width * m_Height * Utils::BytesPerPixel(m_Format);
 
 		VkResult err;
 
@@ -285,17 +284,20 @@ namespace Walnut {
 		m_Height = height;
 
 		Release();
-		AllocateMemory(m_Width * m_Height * Utils::BytesPerPixel(m_Format));
+		AllocateMemory((uint64_t)m_Width * m_Height * Utils::BytesPerPixel(m_Format));
 	}
 
 	void* Image::Decode(const void* buffer, uint64_t length, uint32_t& outWidth, uint32_t& outHeight)
 	{
 		int width, height, channels;
-		uint8_t* data = nullptr;
-		uint64_t size = 0;
 
-		data = stbi_load_from_memory((const stbi_uc*)buffer, length, &width, &height, &channels, 4);
-		size = width * height * 4;
+		uint8_t* data = stbi_load_from_memory((const stbi_uc*)buffer, (int)length, &width, &height, &channels, 4);
+		if (!data)
+		{
+			WL_CORE_ERROR_TAG("Image", "Could not decode image: {}", stbi_failure_reason());
+			outWidth = outHeight = 0;
+			return nullptr;
+		}
 
 		outWidth = width;
 		outHeight = height;

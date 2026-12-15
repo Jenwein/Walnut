@@ -1,5 +1,7 @@
 #include "ApplicationGUI.h"
 
+#include "CustomTitlebar.h"
+
 #include "Walnut/UI/UI.h"
 #include "Walnut/Core/Log.h"
 
@@ -24,7 +26,11 @@
 
 #include "stb_image.h"
 
-#include <iostream>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <thread>
+#include <unordered_map>
 
 // Emedded font
 #include "ImGui/Roboto-Regular.embed"
@@ -33,17 +39,12 @@
 
 extern bool g_ApplicationRunning;
 
-// [Win32] Our example includes a copy of glfw3.lib pre-compiled with VS2010 to maximize ease of testing and compatibility with old VS compilers.
-// To link with VS2010-era libraries, VS2015+ requires linking with legacy_stdio_definitions.lib, which we do using this pragma.
-// Your own project should not be affected, as you are likely to link with a newer binary of GLFW that is adequate for your version of Visual Studio.
-#if defined(_MSC_VER) && (_MSC_VER >= 1900) && !defined(IMGUI_DISABLE_WIN32_FUNCTIONS)
-#pragma comment(lib, "legacy_stdio_definitions")
-#endif
-
 //#define IMGUI_UNLIMITED_FRAME_RATE
-#ifdef _DEBUG
+#ifdef WL_DEBUG
 #define IMGUI_VULKAN_DEBUG_REPORT
 #endif
+
+static constexpr uint32_t VULKAN_API_VERSION = VK_API_VERSION_1_0;
 
 static VkAllocationCallbacks* g_Allocator = NULL;
 static VkInstance               g_Instance = VK_NULL_HANDLE;
@@ -59,15 +60,22 @@ static ImGui_ImplVulkanH_Window g_MainWindowData;
 static int                      g_MinImageCount = 2;
 static bool                     g_SwapChainRebuild = false;
 
-// Per-frame-in-flight
+// Command buffers allocated by Application::GetCommandBuffer, per swapchain image
 static std::vector<std::vector<VkCommandBuffer>> s_AllocatedCommandBuffers;
-static std::vector<std::vector<std::function<void()>>> s_ResourceFreeQueue;
+
+// Number of main window frames submitted to the queue so far, and the number of the
+// last frame that was submitted for each swapchain image
+static uint64_t s_SubmittedFrameCount = 0;
+static std::vector<uint64_t> s_LastSubmittedFrame;
+
+struct QueuedResourceFree
+{
+	uint64_t Frame; // Can be freed once the GPU has completed this frame
+	std::function<void()> Function;
+};
+static std::deque<QueuedResourceFree> s_ResourceFreeQueue;
 
 static VkCommandBuffer s_ActiveCommandBuffer = nullptr;
-
-// Unlike g_MainWindowData.FrameIndex, this is not the the swapchain image index
-// and is always guaranteed to increase (eg. 0, 1, 2, 0, 1, 2)
-static uint32_t s_CurrentFrameIndex = 0;
 
 static std::unordered_map<std::string, ImFont*> s_Fonts;
 
@@ -77,65 +85,103 @@ void check_vk_result(VkResult err)
 {
 	if (err == 0)
 		return;
-	fprintf(stderr, "[vulkan] Error: VkResult = %d\n", err);
+	WL_CORE_ERROR_TAG("Vulkan", "VkResult = {}", (int)err);
 	if (err < 0)
 		abort();
+}
+
+// Startup can't continue, and the Application constructor has no way of reporting failure
+[[noreturn]] static void FatalStartupError(std::string_view message)
+{
+	WL_CORE_FATAL_TAG("Application", "{}", message);
+	std::exit(EXIT_FAILURE);
+}
+
+static void FreeResources(uint64_t completedFrame)
+{
+	while (!s_ResourceFreeQueue.empty() && s_ResourceFreeQueue.front().Frame <= completedFrame)
+	{
+		auto function = std::move(s_ResourceFreeQueue.front().Function);
+		s_ResourceFreeQueue.pop_front();
+		function();
+	}
 }
 
 #ifdef IMGUI_VULKAN_DEBUG_REPORT
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_report(VkDebugReportFlagsEXT flags, VkDebugReportObjectTypeEXT objectType, uint64_t object, size_t location, int32_t messageCode, const char* pLayerPrefix, const char* pMessage, void* pUserData)
 {
-	(void)flags; (void)object; (void)location; (void)messageCode; (void)pUserData; (void)pLayerPrefix; // Unused arguments
-//	fprintf(stderr, "[vulkan] Debug report from ObjectType: %i\nMessage: %s\n\n", objectType, pMessage);
+	if (flags & VK_DEBUG_REPORT_ERROR_BIT_EXT)
+		WL_CORE_ERROR_TAG("Vulkan", "{}", pMessage);
+	else
+		WL_CORE_WARN_TAG("Vulkan", "{}", pMessage);
 	return VK_FALSE;
+}
+
+static bool IsValidationAvailable()
+{
+	uint32_t layerCount = 0;
+	vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
+	std::vector<VkLayerProperties> layers(layerCount);
+	vkEnumerateInstanceLayerProperties(&layerCount, layers.data());
+
+	for (const auto& layer : layers)
+	{
+		if (strcmp(layer.layerName, "VK_LAYER_KHRONOS_validation") == 0)
+			return true;
+	}
+	return false;
 }
 #endif // IMGUI_VULKAN_DEBUG_REPORT
 
-static void SetupVulkan(const char** extensions, uint32_t extensions_count)
+static void SetupVulkan(std::vector<const char*> extensions)
 {
 	VkResult err;
 
 	// Create Vulkan Instance
 	{
+		VkApplicationInfo application_info = {};
+		application_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+		application_info.pEngineName = "Walnut";
+		application_info.apiVersion = VULKAN_API_VERSION;
+
 		VkInstanceCreateInfo create_info = {};
 		create_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-		create_info.enabledExtensionCount = extensions_count;
-		create_info.ppEnabledExtensionNames = extensions;
+		create_info.pApplicationInfo = &application_info;
+
 #ifdef IMGUI_VULKAN_DEBUG_REPORT
-		// Enabling validation layers
+		// The validation layer is part of the Vulkan SDK, so it might not be installed
 		const char* layers[] = { "VK_LAYER_KHRONOS_validation" };
-		create_info.enabledLayerCount = 1;
-		create_info.ppEnabledLayerNames = layers;
+		const bool enable_validation = IsValidationAvailable();
+		if (enable_validation)
+		{
+			create_info.enabledLayerCount = 1;
+			create_info.ppEnabledLayerNames = layers;
+			extensions.push_back(VK_EXT_DEBUG_REPORT_EXTENSION_NAME);
+		}
+		else
+		{
+			WL_CORE_WARN_TAG("Vulkan", "Validation layer not found, running without validation");
+		}
+#endif
 
-		// Enable debug report extension (we need additional storage, so we duplicate the user array to add our new extension to it)
-		const char** extensions_ext = (const char**)malloc(sizeof(const char*) * (extensions_count + 1));
-		memcpy(extensions_ext, extensions, extensions_count * sizeof(const char*));
-		extensions_ext[extensions_count] = "VK_EXT_debug_report";
-		create_info.enabledExtensionCount = extensions_count + 1;
-		create_info.ppEnabledExtensionNames = extensions_ext;
-
-		// Create Vulkan Instance
+		create_info.enabledExtensionCount = (uint32_t)extensions.size();
+		create_info.ppEnabledExtensionNames = extensions.data();
 		err = vkCreateInstance(&create_info, g_Allocator, &g_Instance);
 		check_vk_result(err);
-		free(extensions_ext);
 
-		// Get the function pointer (required for any extensions)
-		auto vkCreateDebugReportCallbackEXT = (PFN_vkCreateDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkCreateDebugReportCallbackEXT");
-		IM_ASSERT(vkCreateDebugReportCallbackEXT != NULL);
+#ifdef IMGUI_VULKAN_DEBUG_REPORT
+		if (enable_validation)
+		{
+			auto vkCreateDebugReportCallbackEXT = (PFN_vkCreateDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkCreateDebugReportCallbackEXT");
+			IM_ASSERT(vkCreateDebugReportCallbackEXT != NULL);
 
-		// Setup the debug report callback
-		VkDebugReportCallbackCreateInfoEXT debug_report_ci = {};
-		debug_report_ci.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
-		debug_report_ci.flags = VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_PERFORMANCE_WARNING_BIT_EXT;
-		debug_report_ci.pfnCallback = debug_report;
-		debug_report_ci.pUserData = NULL;
-		err = vkCreateDebugReportCallbackEXT(g_Instance, &debug_report_ci, g_Allocator, &g_DebugReport);
-		check_vk_result(err);
-#else
-		// Create Vulkan Instance without any debug feature
-		err = vkCreateInstance(&create_info, g_Allocator, &g_Instance);
-		check_vk_result(err);
-		IM_UNUSED(g_DebugReport);
+			VkDebugReportCallbackCreateInfoEXT debug_report_ci = {};
+			debug_report_ci.sType = VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT;
+			debug_report_ci.flags = VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_PERFORMANCE_WARNING_BIT_EXT;
+			debug_report_ci.pfnCallback = debug_report;
+			err = vkCreateDebugReportCallbackEXT(g_Instance, &debug_report_ci, g_Allocator, &g_DebugReport);
+			check_vk_result(err);
+		}
 #endif
 	}
 
@@ -144,7 +190,8 @@ static void SetupVulkan(const char** extensions, uint32_t extensions_count)
 		uint32_t gpu_count;
 		err = vkEnumeratePhysicalDevices(g_Instance, &gpu_count, NULL);
 		check_vk_result(err);
-		IM_ASSERT(gpu_count > 0);
+		if (gpu_count == 0)
+			FatalStartupError("No Vulkan device found");
 
 		VkPhysicalDevice* gpus = (VkPhysicalDevice*)malloc(sizeof(VkPhysicalDevice) * gpu_count);
 		err = vkEnumeratePhysicalDevices(g_Instance, &gpu_count, gpus);
@@ -244,8 +291,7 @@ static void SetupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface
 	vkGetPhysicalDeviceSurfaceSupportKHR(g_PhysicalDevice, g_QueueFamily, wd->Surface, &res);
 	if (res != VK_TRUE)
 	{
-		fprintf(stderr, "Error no WSI support on physical device 0\n");
-		exit(-1);
+		FatalStartupError("The selected Vulkan device can't present to the window");
 	}
 
 	// Select Surface Format
@@ -264,7 +310,7 @@ static void SetupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface
 
 	// Create SwapChain, RenderPass, Framebuffer, etc.
 	IM_ASSERT(g_MinImageCount >= 2);
-	ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, wd, g_QueueFamily, g_Allocator, width, height, g_MinImageCount);
+	ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, wd, g_QueueFamily, g_Allocator, width, height, g_MinImageCount, 0);
 }
 
 static void CleanupVulkan()
@@ -273,8 +319,12 @@ static void CleanupVulkan()
 
 #ifdef IMGUI_VULKAN_DEBUG_REPORT
 	// Remove the debug report callback
-	auto vkDestroyDebugReportCallbackEXT = (PFN_vkDestroyDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkDestroyDebugReportCallbackEXT");
-	vkDestroyDebugReportCallbackEXT(g_Instance, g_DebugReport, g_Allocator);
+	if (g_DebugReport)
+	{
+		auto vkDestroyDebugReportCallbackEXT = (PFN_vkDestroyDebugReportCallbackEXT)vkGetInstanceProcAddr(g_Instance, "vkDestroyDebugReportCallbackEXT");
+		vkDestroyDebugReportCallbackEXT(g_Instance, g_DebugReport, g_Allocator);
+		g_DebugReport = VK_NULL_HANDLE;
+	}
 #endif // IMGUI_VULKAN_DEBUG_REPORT
 
 	vkDestroyDevice(g_Device, g_Allocator);
@@ -284,6 +334,7 @@ static void CleanupVulkan()
 static void CleanupVulkanWindow()
 {
 	ImGui_ImplVulkanH_DestroyWindow(g_Instance, g_Device, &g_MainWindowData, g_Allocator);
+	vkDestroySurfaceKHR(g_Instance, g_MainWindowData.Surface, g_Allocator);
 }
 
 static void FrameRender(Walnut::Application* application, ImGui_ImplVulkanH_Window* wd, ImDrawData* draw_data)
@@ -294,13 +345,11 @@ static void FrameRender(Walnut::Application* application, ImGui_ImplVulkanH_Wind
 	VkSemaphore render_complete_semaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
 	err = vkAcquireNextImageKHR(g_Device, wd->Swapchain, UINT64_MAX, image_acquired_semaphore, VK_NULL_HANDLE, &wd->FrameIndex);
 	if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR)
-	{
 		g_SwapChainRebuild = true;
+	if (err == VK_ERROR_OUT_OF_DATE_KHR)
 		return;
-	}
-	check_vk_result(err);
-
-	s_CurrentFrameIndex = (s_CurrentFrameIndex + 1) % g_MainWindowData.ImageCount;
+	if (err != VK_SUBOPTIMAL_KHR) // The image was acquired and its semaphore signaled, so this frame still has to be submitted
+		check_vk_result(err);
 
 	ImGui_ImplVulkanH_Frame* fd = &wd->Frames[wd->FrameIndex];
 	{
@@ -311,15 +360,11 @@ static void FrameRender(Walnut::Application* application, ImGui_ImplVulkanH_Wind
 		check_vk_result(err);
 	}
 	
-	{
-		// Free resources in queue
-		for (auto& func : s_ResourceFreeQueue[s_CurrentFrameIndex])
-			func();
-		s_ResourceFreeQueue[s_CurrentFrameIndex].clear();
-	}
+	// This fence also covers everything that was submitted to the queue before it
+	FreeResources(s_LastSubmittedFrame[wd->FrameIndex]);
+
 	{
 		// Free command buffers allocated by Application::GetCommandBuffer
-		// These use g_MainWindowData.FrameIndex and not s_CurrentFrameIndex because they're tied to the swapchain image index
 		auto& allocatedCommandBuffers = s_AllocatedCommandBuffers[wd->FrameIndex];
 		if (allocatedCommandBuffers.size() > 0)
 		{
@@ -373,6 +418,7 @@ static void FrameRender(Walnut::Application* application, ImGui_ImplVulkanH_Wind
 		check_vk_result(err);
 		err = vkQueueSubmit(g_Queue, 1, &info, fd->Fence);
 		check_vk_result(err);
+		s_LastSubmittedFrame[wd->FrameIndex] = ++s_SubmittedFrameCount;
 	}
 }
 
@@ -390,17 +436,19 @@ static void FramePresent(ImGui_ImplVulkanH_Window* wd)
 	info.pImageIndices = &wd->FrameIndex;
 	VkResult err = vkQueuePresentKHR(g_Queue, &info);
 	if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR)
-	{
 		g_SwapChainRebuild = true;
+	if (err == VK_ERROR_OUT_OF_DATE_KHR)
 		return;
-	}
-	check_vk_result(err);
-	wd->SemaphoreIndex = (wd->SemaphoreIndex + 1) % wd->ImageCount; // Now we can use the next set of semaphores
+	if (err != VK_SUBOPTIMAL_KHR)
+		check_vk_result(err);
+	wd->SemaphoreIndex = (wd->SemaphoreIndex + 1) % wd->SemaphoreCount; // Now we can use the next set of semaphores
 }
+
+static constexpr const char* DOCKSPACE_WINDOW_NAME = "DockSpaceWindow";
 
 static void glfw_error_callback(int error, const char* description)
 {
-	fprintf(stderr, "Glfw Error %d: %s\n", error, description);
+	WL_CORE_ERROR_TAG("GLFW", "Error {}: {}", error, description);
 }
 
 namespace Walnut {
@@ -436,49 +484,51 @@ namespace Walnut {
 		// Setup GLFW window
 		glfwSetErrorCallback(glfw_error_callback);
 		if (!glfwInit())
-		{
-			std::cerr << "Could not initalize GLFW!\n";
-			return;
-		}
+			FatalStartupError("Could not initialize GLFW");
 
 		glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
 
-		if (m_Specification.CustomTitlebar)
-		{
-			glfwWindowHint(GLFW_TITLEBAR, false);
-
-			// NOTE(Yan): Undecorated windows are probably
-			//            also desired, so make this an option
-			// glfwWindowHint(GLFW_DECORATED, false);
-		}
-
-		GLFWmonitor* primaryMonitor = glfwGetPrimaryMonitor();
-		const GLFWvidmode* videoMode = glfwGetVideoMode(primaryMonitor);
-
-		int monitorX, monitorY;
-		glfwGetMonitorPos(primaryMonitor, &monitorX, &monitorY);
-
+		glfwWindowHint(GLFW_RESIZABLE, m_Specification.WindowResizeable ? GLFW_TRUE : GLFW_FALSE);
 		glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 
 		m_WindowHandle = glfwCreateWindow(m_Specification.Width, m_Specification.Height, m_Specification.Name.c_str(), NULL, NULL);
+		if (!m_WindowHandle)
+			FatalStartupError("Could not create window");
 
 		if (m_Specification.CenterWindow)
 		{
-			glfwSetWindowPos(m_WindowHandle,
-				monitorX + (videoMode->width - m_Specification.Width) / 2,
-				monitorY + (videoMode->height - m_Specification.Height) / 2);
+			if (GLFWmonitor* primaryMonitor = glfwGetPrimaryMonitor())
+			{
+				const GLFWvidmode* videoMode = glfwGetVideoMode(primaryMonitor);
 
-			glfwSetWindowAttrib(m_WindowHandle, GLFW_RESIZABLE, m_Specification.WindowResizeable ? GLFW_TRUE : GLFW_FALSE);
+				int monitorX, monitorY;
+				glfwGetMonitorPos(primaryMonitor, &monitorX, &monitorY);
+
+				glfwSetWindowPos(m_WindowHandle,
+					monitorX + (videoMode->width - (int)m_Specification.Width) / 2,
+					monitorY + (videoMode->height - (int)m_Specification.Height) / 2);
+			}
 		}
-		
+
+		glfwSetWindowUserPointer(m_WindowHandle, this);
+
+		if (m_Specification.CustomTitlebar)
+		{
+			const bool installed = m_Specification.UseDockspace &&
+				InstallCustomTitlebar(m_WindowHandle, [this](int x, int y) { return IsTitleBarDragArea((float)x, (float)y); });
+
+			if (!installed)
+			{
+				WL_CORE_WARN_TAG("Application", "Custom titlebar requires Windows and UseDockspace, using the native titlebar");
+				m_Specification.CustomTitlebar = false;
+			}
+		}
+
 		glfwShowWindow(m_WindowHandle);
 
 		// Setup Vulkan
 		if (!glfwVulkanSupported())
-		{
-			std::cerr << "GLFW: Vulkan not supported!\n";
-			return;
-		}
+			FatalStartupError("Vulkan is not supported on this system");
 		
 		// Set icon
 		GLFWimage icon;
@@ -487,20 +537,20 @@ namespace Walnut {
 		{
 			std::string iconPathStr = m_Specification.IconPath.string();
 			icon.pixels = stbi_load(iconPathStr.c_str(), &icon.width, &icon.height, &channels, 4);
-			glfwSetWindowIcon(m_WindowHandle, 1, &icon);
-			stbi_image_free(icon.pixels);
+			if (icon.pixels)
+			{
+				glfwSetWindowIcon(m_WindowHandle, 1, &icon);
+				stbi_image_free(icon.pixels);
+			}
+			else
+			{
+				WL_CORE_ERROR_TAG("Application", "Could not load window icon {}", iconPathStr);
+			}
 		}
-
-		glfwSetWindowUserPointer(m_WindowHandle, this);
-		glfwSetTitlebarHitTestCallback(m_WindowHandle, [](GLFWwindow* window, int x, int y, int* hit)
-		{
-			Application* app = (Application*)glfwGetWindowUserPointer(window);
-			*hit = app->IsTitleBarHovered();
-		});
 
 		uint32_t extensions_count = 0;
 		const char** extensions = glfwGetRequiredInstanceExtensions(&extensions_count);
-		SetupVulkan(extensions, extensions_count);
+		SetupVulkan(std::vector<const char*>(extensions, extensions + extensions_count));
 
 		// Create Window Surface
 		VkSurfaceKHR surface;
@@ -514,7 +564,7 @@ namespace Walnut {
 		SetupVulkanWindow(wd, surface, w, h);
 
 		s_AllocatedCommandBuffers.resize(wd->ImageCount);
-		s_ResourceFreeQueue.resize(wd->ImageCount);
+		s_LastSubmittedFrame.assign(wd->ImageCount, 0);
 
 		// Setup Dear ImGui context
 		IMGUI_CHECKVERSION();
@@ -550,6 +600,7 @@ namespace Walnut {
 		// Setup Platform/Renderer backends
 		ImGui_ImplGlfw_InitForVulkan(m_WindowHandle, true);
 		ImGui_ImplVulkan_InitInfo init_info = {};
+		init_info.ApiVersion = VULKAN_API_VERSION;
 		init_info.Instance = g_Instance;
 		init_info.PhysicalDevice = g_PhysicalDevice;
 		init_info.Device = g_Device;
@@ -557,15 +608,17 @@ namespace Walnut {
 		init_info.Queue = g_Queue;
 		init_info.PipelineCache = g_PipelineCache;
 		init_info.DescriptorPool = g_DescriptorPool;
-		init_info.Subpass = 0;
 		init_info.MinImageCount = g_MinImageCount;
 		init_info.ImageCount = wd->ImageCount;
-		init_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+		init_info.PipelineInfoMain.RenderPass = wd->RenderPass;
+		init_info.PipelineInfoMain.Subpass = 0;
+		init_info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
 		init_info.Allocator = g_Allocator;
 		init_info.CheckVkResultFn = check_vk_result;
-		ImGui_ImplVulkan_Init(&init_info, wd->RenderPass);
+		ImGui_ImplVulkan_Init(&init_info);
 
 		// Load default font
+		style.FontSizeBase = 20.0f;
 		ImFontConfig fontConfig;
 		fontConfig.FontDataOwnedByAtlas = false;
 		ImFont* robotoFont = io.Fonts->AddFontFromMemoryTTF((void*)g_RobotoRegular, sizeof(g_RobotoRegular), 20.0f, &fontConfig);
@@ -573,36 +626,6 @@ namespace Walnut {
 		s_Fonts["Bold"] = io.Fonts->AddFontFromMemoryTTF((void*)g_RobotoBold, sizeof(g_RobotoBold), 20.0f, &fontConfig);
 		s_Fonts["Italic"] = io.Fonts->AddFontFromMemoryTTF((void*)g_RobotoItalic, sizeof(g_RobotoItalic), 20.0f, &fontConfig);
 		io.FontDefault = robotoFont;
-
-		// Upload Fonts
-		{
-			// Use any command queue
-			VkCommandPool command_pool = wd->Frames[wd->FrameIndex].CommandPool;
-			VkCommandBuffer command_buffer = wd->Frames[wd->FrameIndex].CommandBuffer;
-
-			err = vkResetCommandPool(g_Device, command_pool, 0);
-			check_vk_result(err);
-			VkCommandBufferBeginInfo begin_info = {};
-			begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-			begin_info.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-			err = vkBeginCommandBuffer(command_buffer, &begin_info);
-			check_vk_result(err);
-
-			ImGui_ImplVulkan_CreateFontsTexture(command_buffer);
-
-			VkSubmitInfo end_info = {};
-			end_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-			end_info.commandBufferCount = 1;
-			end_info.pCommandBuffers = &command_buffer;
-			err = vkEndCommandBuffer(command_buffer);
-			check_vk_result(err);
-			err = vkQueueSubmit(g_Queue, 1, &end_info, VK_NULL_HANDLE);
-			check_vk_result(err);
-
-			err = vkDeviceWaitIdle(g_Device);
-			check_vk_result(err);
-			ImGui_ImplVulkan_DestroyFontUploadObjects();
-		}
 
 		// Load images
 		{
@@ -645,6 +668,13 @@ namespace Walnut {
 
 		m_LayerStack.clear();
 
+		// These can keep layers and their resources alive
+		m_MenubarCallback = nullptr;
+		{
+			std::scoped_lock<std::mutex> lock(m_EventQueueMutex);
+			m_EventQueue = {};
+		}
+
 		// Release resources
 		// NOTE(Yan): to avoid doing this manually, we shouldn't
 		//            store resources in this Application class
@@ -658,17 +688,15 @@ namespace Walnut {
 		VkResult err = vkDeviceWaitIdle(g_Device);
 		check_vk_result(err);
 
-		// Free resources in queue
-		for (auto& queue : s_ResourceFreeQueue)
-		{
-			for (auto& func : queue)
-				func();
-		}
-		s_ResourceFreeQueue.clear();
+		FreeResources(UINT64_MAX);
+		s_AllocatedCommandBuffers.clear();
+		s_LastSubmittedFrame.clear();
+		s_Fonts.clear();
 
 		ImGui_ImplVulkan_Shutdown();
 		ImGui_ImplGlfw_Shutdown();
 		ImGui::DestroyContext();
+		RemoveCustomTitlebar(m_WindowHandle);
 
 		CleanupVulkanWindow();
 		CleanupVulkan();
@@ -684,119 +712,62 @@ namespace Walnut {
 	void Application::UI_DrawTitlebar(float& outTitlebarHeight)
 	{
 		const float titlebarHeight = 58.0f;
-		const bool isMaximized = IsMaximized();
-		float titlebarVerticalOffset = isMaximized ? -6.0f : 0.0f;
 		const ImVec2 windowPadding = ImGui::GetCurrentWindow()->WindowPadding;
 
-		ImGui::SetCursorPos(ImVec2(windowPadding.x, windowPadding.y + titlebarVerticalOffset));
+		ImGui::SetCursorPos(windowPadding);
 		const ImVec2 titlebarMin = ImGui::GetCursorScreenPos();
-		const ImVec2 titlebarMax = { ImGui::GetCursorScreenPos().x + ImGui::GetWindowWidth() - windowPadding.y * 2.0f,
-									 ImGui::GetCursorScreenPos().y + titlebarHeight };
-		auto* bgDrawList = ImGui::GetBackgroundDrawList();
-		auto* fgDrawList = ImGui::GetForegroundDrawList();
-		bgDrawList->AddRectFilled(titlebarMin, titlebarMax, UI::Colors::Theme::titlebar);
-		// DEBUG TITLEBAR BOUNDS
-		// fgDrawList->AddRect(titlebarMin, titlebarMax, UI::Colors::Theme::invalidPrefab);
+		const ImVec2 titlebarMax = { titlebarMin.x + ImGui::GetWindowWidth() - windowPadding.x * 2.0f,
+									 titlebarMin.y + titlebarHeight };
+
+		auto* drawList = ImGui::GetWindowDrawList();
+		drawList->AddRectFilled(titlebarMin, titlebarMax, UI::Colors::Theme::titlebar);
 
 		// Logo
+		const float logoSize = 48.0f;
+		const ImVec2 logoMin = { titlebarMin.x + 16.0f, titlebarMin.y + 5.0f };
+		drawList->AddImage(m_AppHeaderIcon->GetDescriptorSet(), logoMin, { logoMin.x + logoSize, logoMin.y + logoSize });
+
+		// Centered window title
 		{
-			const int logoWidth = 48;// m_LogoTex->GetWidth();
-			const int logoHeight = 48;// m_LogoTex->GetHeight();
-			const ImVec2 logoOffset(16.0f + windowPadding.x, 5.0f + windowPadding.y + titlebarVerticalOffset);
-			const ImVec2 logoRectStart = { ImGui::GetItemRectMin().x + logoOffset.x, ImGui::GetItemRectMin().y + logoOffset.y };
-			const ImVec2 logoRectMax = { logoRectStart.x + logoWidth, logoRectStart.y + logoHeight };
-			fgDrawList->AddImage(m_AppHeaderIcon->GetDescriptorSet(), logoRectStart, logoRectMax);
+			const ImVec2 textSize = ImGui::CalcTextSize(m_Specification.Name.c_str());
+			const ImVec2 textMin = { (titlebarMin.x + titlebarMax.x - textSize.x) * 0.5f, titlebarMin.y + 8.0f };
+			drawList->AddText(textMin, UI::Colors::Theme::text, m_Specification.Name.c_str());
 		}
 
-		ImGui::BeginHorizontal("Titlebar", { ImGui::GetWindowWidth() - windowPadding.y * 2.0f, ImGui::GetFrameHeightWithSpacing() });
-
-		static float moveOffsetX;
-		static float moveOffsetY;
-		const float w = ImGui::GetContentRegionAvail().x;
-		const float buttonsAreaWidth = 94;
-
-		// Title bar drag area
-		// On Windows we hook into the GLFW win32 window internals
-		ImGui::SetCursorPos(ImVec2(windowPadding.x, windowPadding.y + titlebarVerticalOffset)); // Reset cursor pos
-		// DEBUG DRAG BOUNDS
-		// fgDrawList->AddRect(ImGui::GetCursorScreenPos(), ImVec2(ImGui::GetCursorScreenPos().x + w - buttonsAreaWidth, ImGui::GetCursorScreenPos().y + titlebarHeight), UI::Colors::Theme::invalidPrefab);
-		ImGui::InvisibleButton("##titleBarDragZone", ImVec2(w - buttonsAreaWidth, titlebarHeight));
-
-		m_TitleBarHovered = ImGui::IsItemHovered();
-
-		if (isMaximized)
-		{
-			float windowMousePosY = ImGui::GetMousePos().y - ImGui::GetCursorScreenPos().y;
-			if (windowMousePosY >= 0.0f && windowMousePosY <= 5.0f)
-				m_TitleBarHovered = true; // Account for the top-most pixels which don't register
-		}
-
-		// Draw Menubar
+		// Menubar
+		ImRect menubarRect(titlebarMin, titlebarMin);
 		if (m_MenubarCallback)
 		{
-			ImGui::SuspendLayout();
-			{
-				ImGui::SetItemAllowOverlap();
-				const float logoHorizontalOffset = 16.0f * 2.0f + 48.0f + windowPadding.x;
-				ImGui::SetCursorPos(ImVec2(logoHorizontalOffset, 6.0f + titlebarVerticalOffset));
-				UI_DrawMenubar();
-
-				if (ImGui::IsItemHovered())
-					m_TitleBarHovered = false;
-			}
-
-			ImGui::ResumeLayout();
+			ImGui::SetCursorPos(ImVec2(16.0f * 2.0f + logoSize + windowPadding.x, 6.0f));
+			UI_DrawMenubar();
+			menubarRect = UI::GetItemRect();
 		}
 
-		{
-			// Centered Window title
-			ImVec2 currentCursorPos = ImGui::GetCursorPos();
-			ImVec2 textSize = ImGui::CalcTextSize(m_Specification.Name.c_str());
-			ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() * 0.5f - textSize.x * 0.5f, 2.0f + windowPadding.y + 6.0f));
-			ImGui::Text("%s", m_Specification.Name.c_str()); // Draw title
-			ImGui::SetCursorPos(currentCursorPos);
-		}
-
-		// Window buttons
+		// Window buttons, from right to left
 		const ImU32 buttonColN = UI::Colors::ColorWithMultipliedValue(UI::Colors::Theme::text, 0.9f);
 		const ImU32 buttonColH = UI::Colors::ColorWithMultipliedValue(UI::Colors::Theme::text, 1.2f);
 		const ImU32 buttonColP = UI::Colors::Theme::textDarker;
-		const float buttonWidth = 14.0f;
-		const float buttonHeight = 14.0f;
+		const float buttonSize = 14.0f;
+		const float buttonSpacing = 16.0f;
 
-		// Minimize Button
+		ImVec2 buttonMin = { titlebarMax.x - 12.0f - buttonSize, titlebarMin.y + 16.0f };
 
-		ImGui::Spring();
-		UI::ShiftCursorY(8.0f);
+		// Close
+		ImGui::SetCursorScreenPos(buttonMin);
+		if (ImGui::InvisibleButton("Close", ImVec2(buttonSize, buttonSize)))
+			Close();
+		UI::DrawButtonImage(m_IconClose, UI::Colors::Theme::text, UI::Colors::ColorWithMultipliedValue(UI::Colors::Theme::text, 1.4f), buttonColP);
+
+		// Maximize/restore
+		if (m_Specification.WindowResizeable)
 		{
-			const int iconWidth = m_IconMinimize->GetWidth();
-			const int iconHeight = m_IconMinimize->GetHeight();
-			const float padY = (buttonHeight - (float)iconHeight) / 2.0f;
-			if (ImGui::InvisibleButton("Minimize", ImVec2(buttonWidth, buttonHeight)))
-			{
-				// TODO: move this stuff to a better place, like Window class
-				if (m_WindowHandle)
-				{
-					Application::Get().QueueEvent([windowHandle = m_WindowHandle]() { glfwIconifyWindow(windowHandle); });
-				}
-			}
-
-			UI::DrawButtonImage(m_IconMinimize, buttonColN, buttonColH, buttonColP, UI::RectExpanded(UI::GetItemRect(), 0.0f, -padY));
-		}
-
-
-		// Maximize Button
-		ImGui::Spring(-1.0f, 17.0f);
-		UI::ShiftCursorY(8.0f);
-		{
-			const int iconWidth = m_IconMaximize->GetWidth();
-			const int iconHeight = m_IconMaximize->GetHeight();
-
 			const bool isMaximized = IsMaximized();
 
-			if (ImGui::InvisibleButton("Maximize", ImVec2(buttonWidth, buttonHeight)))
+			buttonMin.x -= buttonSize + buttonSpacing;
+			ImGui::SetCursorScreenPos(buttonMin);
+			if (ImGui::InvisibleButton("Maximize", ImVec2(buttonSize, buttonSize)))
 			{
-				Application::Get().QueueEvent([isMaximized, windowHandle = m_WindowHandle]()
+				QueueEvent([isMaximized, windowHandle = m_WindowHandle]()
 				{
 					if (isMaximized)
 						glfwRestoreWindow(windowHandle);
@@ -804,26 +775,55 @@ namespace Walnut {
 						glfwMaximizeWindow(windowHandle);
 				});
 			}
-
 			UI::DrawButtonImage(isMaximized ? m_IconRestore : m_IconMaximize, buttonColN, buttonColH, buttonColP);
 		}
 
-		// Close Button
-		ImGui::Spring(-1.0f, 15.0f);
-		UI::ShiftCursorY(8.0f);
+		// Minimize
 		{
-			const int iconWidth = m_IconClose->GetWidth();
-			const int iconHeight = m_IconClose->GetHeight();
-			if (ImGui::InvisibleButton("Close", ImVec2(buttonWidth, buttonHeight)))
-				Application::Get().Close();
+			buttonMin.x -= buttonSize + buttonSpacing;
+			ImGui::SetCursorScreenPos(buttonMin);
+			if (ImGui::InvisibleButton("Minimize", ImVec2(buttonSize, buttonSize)))
+				QueueEvent([windowHandle = m_WindowHandle]() { glfwIconifyWindow(windowHandle); });
 
-			UI::DrawButtonImage(m_IconClose, UI::Colors::Theme::text, UI::Colors::ColorWithMultipliedValue(UI::Colors::Theme::text, 1.4f), buttonColP);
+			const float padY = (buttonSize - (float)m_IconMinimize->GetHeight()) / 2.0f;
+			UI::DrawButtonImage(m_IconMinimize, buttonColN, buttonColH, buttonColP, UI::RectExpanded(UI::GetItemRect(), 0.0f, -padY));
 		}
 
-		ImGui::Spring(-1.0f, 18.0f);
-		ImGui::EndHorizontal();
+		// Everything that isn't a control can be used to drag the window. Stored relative to the
+		// window, because that's what the hit test uses.
+		const ImVec2 viewportPos = ImGui::GetMainViewport()->Pos;
+		const ImVec2 dragMax = { buttonMin.x - buttonSpacing * 0.5f, titlebarMax.y };
+		m_TitlebarDragRect = UI::RectOffset(ImRect(titlebarMin, dragMax), -viewportPos.x, -viewportPos.y);
+		m_TitlebarMenubarRect = UI::RectOffset(menubarRect, -viewportPos.x, -viewportPos.y);
 
 		outTitlebarHeight = titlebarHeight;
+	}
+
+	bool Application::IsTitleBarDragArea(float x, float y) const
+	{
+		const ImVec2 position(x, y);
+		if (!m_TitlebarDragRect.Contains(position) || m_TitlebarMenubarRect.Contains(position))
+			return false;
+
+		// Let ImGui handle the mouse if a popup is open (so clicking closes it), or if another
+		// ImGui window is on top of the titlebar
+		if (ImGui::IsPopupOpen((const char*)nullptr, ImGuiPopupFlags_AnyPopup))
+			return false;
+
+		const ImVec2 viewportPos = ImGui::GetMainViewport()->Pos;
+		ImGuiWindow* hoveredWindow = nullptr;
+		ImGui::FindHoveredWindowEx(ImVec2(viewportPos.x + x, viewportPos.y + y), true, &hoveredWindow, nullptr);
+		return hoveredWindow && strcmp(hoveredWindow->Name, DOCKSPACE_WINDOW_NAME) == 0;
+	}
+
+	bool Application::IsTitleBarHovered() const
+	{
+		if (!m_Specification.CustomTitlebar || !glfwGetWindowAttrib(m_WindowHandle, GLFW_HOVERED))
+			return false;
+
+		double x, y;
+		glfwGetCursorPos(m_WindowHandle, &x, &y);
+		return IsTitleBarDragArea((float)x, (float)y);
 	}
 
 	void Application::UI_DrawMenubar()
@@ -873,38 +873,33 @@ namespace Walnut {
 			// Generally you may always pass all inputs to dear imgui, and hide them from your application based on those two flags.
 			glfwPollEvents();
 
+			// Process custom event queue. Events run without holding the lock, so they can queue further events.
+			std::queue<std::function<void()>> events;
 			{
 				std::scoped_lock<std::mutex> lock(m_EventQueueMutex);
-
-				// Process custom event queue
-				while (m_EventQueue.size() > 0)
-				{
-					auto& func = m_EventQueue.front();
-					func();
-					m_EventQueue.pop();
-				}
+				events.swap(m_EventQueue);
 			}
+			for (; !events.empty(); events.pop())
+				events.front()();
 
 			for (auto& layer : m_LayerStack)
 				layer->OnUpdate(m_TimeStep);
 
 			// Resize swap chain?
-			if (g_SwapChainRebuild)
+			int width, height;
+			glfwGetFramebufferSize(m_WindowHandle, &width, &height);
+			if (width > 0 && height > 0 && (g_SwapChainRebuild || wd->Width != width || wd->Height != height))
 			{
-				int width, height;
-				glfwGetFramebufferSize(m_WindowHandle, &width, &height);
-				if (width > 0 && height > 0)
-				{
-					ImGui_ImplVulkan_SetMinImageCount(g_MinImageCount);
-					ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, &g_MainWindowData, g_QueueFamily, g_Allocator, width, height, g_MinImageCount);
-					g_MainWindowData.FrameIndex = 0;
+				ImGui_ImplVulkan_SetMinImageCount(g_MinImageCount);
+				ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, wd, g_QueueFamily, g_Allocator, width, height, g_MinImageCount, 0);
+				wd->FrameIndex = 0;
 
-					// Clear allocated command buffers from here since entire pool is destroyed
-					s_AllocatedCommandBuffers.clear();
-					s_AllocatedCommandBuffers.resize(g_MainWindowData.ImageCount);
+				// The device is idle and all command pools have been destroyed
+				s_AllocatedCommandBuffers.clear();
+				s_AllocatedCommandBuffers.resize(wd->ImageCount);
+				s_LastSubmittedFrame.assign(wd->ImageCount, s_SubmittedFrameCount);
 
-					g_SwapChainRebuild = false;
-				}
+				g_SwapChainRebuild = false;
 			}
 
 			// Start the Dear ImGui frame
@@ -931,11 +926,11 @@ namespace Walnut {
 
 				const bool isMaximized = IsMaximized();
 
-				ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, isMaximized ? ImVec2(6.0f, 6.0f) : ImVec2(1.0f, 1.0f));
+				ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(1.0f, 1.0f));
 				ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 3.0f);
 
 				ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4{ 0.0f, 0.0f, 0.0f, 0.0f });
-				ImGui::Begin("DockSpaceWindow", nullptr, window_flags);
+				ImGui::Begin(DOCKSPACE_WINDOW_NAME, nullptr, window_flags);
 				ImGui::PopStyleColor(); // MenuBarBg
 				ImGui::PopStyleVar(2);
 
@@ -1005,8 +1000,8 @@ namespace Walnut {
 			else
 				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
-			float time = GetTime();
-			m_FrameTime = time - m_LastFrameTime;
+			const double time = glfwGetTime();
+			m_FrameTime = (float)(time - m_LastFrameTime);
 			m_TimeStep = glm::min<float>(m_FrameTime, 0.0333f);
 			m_LastFrameTime = time;
 		}
@@ -1016,7 +1011,7 @@ namespace Walnut {
 	void Application::SetMenubarCallback(const std::function<void()>& menubarCallback)
 	{
 		if (!m_Specification.UseDockspace)
-			WL_CORE_WARN_TAG("Application", "Application::SetMenubarCallback - ApplicationSpecification::UseDockspace is false to menubar will not be visible.");
+			WL_CORE_WARN_TAG("Application", "Application::SetMenubarCallback - ApplicationSpecification::UseDockspace is false, so the menubar will not be visible.");
 
 		m_MenubarCallback = menubarCallback;
 	}
@@ -1107,7 +1102,9 @@ namespace Walnut {
 
 	void Application::SubmitResourceFree(std::function<void()>&& func)
 	{
-		s_ResourceFreeQueue[s_CurrentFrameIndex].emplace_back(func);
+		// The resource could still be used by the frame that is being built right now, including by additional
+		// platform windows. Those are submitted after the main window, so wait for the frame after that.
+		s_ResourceFreeQueue.push_back({ s_SubmittedFrameCount + 2, std::move(func) });
 	}
 
 	ImFont* Application::GetFont(const std::string& name)

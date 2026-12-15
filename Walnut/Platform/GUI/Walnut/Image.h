@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include "vulkan/vulkan.h"
 
@@ -19,6 +20,9 @@ namespace Walnut {
 		Image(std::string_view path);
 		Image(uint32_t width, uint32_t height, ImageFormat format, const void* data = nullptr);
 		~Image();
+
+		Image(const Image&) = delete;
+		Image& operator=(const Image&) = delete;
 
 		void SetData(const void* data);
 
@@ -39,7 +43,6 @@ namespace Walnut {
 		VkImage m_Image = nullptr;
 		VkImageView m_ImageView = nullptr;
 		VkDeviceMemory m_Memory = nullptr;
-		VkSampler m_Sampler = nullptr;
 
 		ImageFormat m_Format = ImageFormat::None;
 

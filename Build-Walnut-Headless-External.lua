@@ -5,7 +5,7 @@ IncludeDir["glm"] = "../vendor/glm"
 IncludeDir["spdlog"] = "../vendor/spdlog/include"
 
 group "Dependencies"
-   include "vendor/yaml-cpp"
+   include "vendor/premake/Build-yaml-cpp.lua"
 group ""
 
 group "Core"
