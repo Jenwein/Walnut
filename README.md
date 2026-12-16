@@ -8,7 +8,7 @@ Walnut currently supports Windows. This repository is a fork of [StudioCherno/Wa
 _<center>Forest Launcher - an application made with Walnut</center>_
 
 ## Requirements
-- Visual Studio 2022 or newer with the "Desktop development with C++" workload and the MSVC v143 toolset
+- Visual Studio 2026 with the "Desktop development with C++" workload and the MSVC v145 toolset
 - [Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows), with the `VULKAN_SDK` environment variable set (the installer does this)
 
 ## Getting Started

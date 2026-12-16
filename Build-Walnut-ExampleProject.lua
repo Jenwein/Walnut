@@ -6,6 +6,7 @@ workspace "WalnutApp"
 
    -- Workspace-wide build options for MSVC
    filter "system:windows"
+      toolset "msc-v145"
       buildoptions { "/EHsc", "/Zc:preprocessor", "/Zc:__cplusplus" }
 
 outputdir = "%{cfg.buildcfg}-%{cfg.system}-%{cfg.architecture}"
